@@ -49,6 +49,8 @@ if [ ! -f /root/.claude/.credentials.json ]; then
   exit 0
 fi
 
+# קישור כניסה לדף הניהול בלי סיסמה, אם חסר
+grep -a -q "^ADMIN_LINK_KEY=." .env || { sed -i "/^ADMIN_LINK_KEY=/d" .env; echo "ADMIN_LINK_KEY=$(python3 -c 'import secrets;print(secrets.token_urlsafe(24))')" >> .env; }
 # שלוחת הטלפון: מחרוזת סודית לכתובת, אם חסרה
 grep -a -q "^PHONE_TOKEN=." .env || { sed -i "/^PHONE_TOKEN=/d" .env; echo "PHONE_TOKEN=$(python3 -c 'import secrets;print(secrets.token_urlsafe(18))')" >> .env; }
 cp email-claude.service email-claude-admin.service email-claude-phone.service /etc/systemd/system/

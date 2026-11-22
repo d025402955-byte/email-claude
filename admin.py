@@ -26,6 +26,9 @@ log = common.get_logger("admin")
 PASSWORD = cfg("ADMIN_PASSWORD", required=True)
 PORT = int(cfg("ADMIN_PORT", "8090"))
 TOKEN = hmac.new(PASSWORD.encode(), b"email-claude-admin", hashlib.sha256).hexdigest()
+# קישור כניסה אישי, בלי להקליד סיסמה: https://<השרת>/email/login?key=<ADMIN_LINK_KEY>
+LINK_KEY = cfg("ADMIN_LINK_KEY", "")
+COOKIE = f"auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
 
 # שגיאות אחרונות בשליחה, כדי להציג אותן בדף
 errors = {}
@@ -94,6 +97,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         if url.path == "/login":
+            if LINK_KEY and len(LINK_KEY) >= 20 and hmac.compare_digest(q.get("key", ""), LINK_KEY):
+                return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
             return self.reply(200, LOGIN_HTML, "text/html; charset=utf-8")
         if not self.logged_in():
             if url.path.startswith("/api/"):
@@ -125,7 +130,7 @@ class Handler(BaseHTTPRequestHandler):
             if hmac.compare_digest(data.get("password", ""), PASSWORD):
                 return self.reply(302, "", headers={
                     "Location": "./",
-                    "Set-Cookie": f"auth={TOKEN}; HttpOnly; SameSite=Strict; Path=/; Max-Age=2592000",
+                    "Set-Cookie": COOKIE,
                 })
             time.sleep(2)  # האטה מול ניחוש סיסמאות
             return self.reply(302, "", headers={"Location": "login?bad=1"})
