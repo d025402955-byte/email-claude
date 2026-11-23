@@ -3,3 +3,4 @@ bot.log
 state.json
 state.lock
 __pycache__/
+transcribe_jobs/

@@ -199,7 +199,8 @@ APP_HTML = r"""<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf
 @media(max-width:700px){body{flex-direction:column}#side{width:100%;max-height:35vh}}
 </style></head><body>
 <div id="side"><h1>📧 Claude במייל</h1>
-<button id="newbtn" onclick="newThread()">+ שיחה חדשה</button><div id="list"></div></div>
+<button id="newbtn" onclick="newThread()">+ שיחה חדשה</button>
+<a href="../transcribe/" style="margin:0 12px 12px;padding:9px;text-align:center;border:1px solid #c96442;color:#c96442;border-radius:8px;text-decoration:none;font-size:15px">📜 תמלול כתב יד / PDF</a><div id="list"></div></div>
 <div id="main">
  <div id="head"><span class="t" id="htitle">בחר שיחה</span><input id="title" placeholder="נושא השיחה החדשה">
   <button id="closebtn" onclick="closeThread()" hidden title="סוגר את השיחה בשרת כדי לפנות זיכרון. מייל או הודעה חדשים יפתחו אותה מחדש">סגור בשרת</button></div>
@@ -243,6 +244,8 @@ async function closeThread(){if(cur&&confirm('לסגור את השיחה בשר�
 document.getElementById('text').addEventListener('keydown',e=>{if(e.key=='Enter'&&(e.ctrlKey||e.metaKey))send(e)});
 loadList();setInterval(loadList,10000);setInterval(loadMsgs,3000);
 </script></body></html>"""
+
+
 
 
 def main():
