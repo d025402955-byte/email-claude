@@ -9,9 +9,13 @@
 נכנסים עם הסיסמה שב-ADMIN_PASSWORD שבקובץ .env.
 """
 
+import base64
 import hashlib
 import hmac
 import json
+import os
+import re
+import urllib.request
 import threading
 import time
 import urllib.parse
@@ -29,6 +33,72 @@ TOKEN = hmac.new(PASSWORD.encode(), b"email-claude-admin", hashlib.sha256).hexdi
 # קישור כניסה אישי, בלי להקליד סיסמה: https://<השרת>/email/login?key=<ADMIN_LINK_KEY>
 LINK_KEY = cfg("ADMIN_LINK_KEY", "")
 COOKIE = f"auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+
+# קבצים שמצורפים מהדף נשמרים כאן, בתוך תיקיית העבודה כדי ש-Claude יוכל לקרוא אותם
+UPLOAD_DIR = os.path.join(common.WORK_DIR, "uploads")
+MAX_UPLOAD = 30 * 1024 * 1024  # סך כל הקבצים בהודעה אחת
+
+
+def save_files(files):
+    """שומר קבצים שהגיעו מהדף (שם + base64) ומחזיר את הנתיבים שלהם."""
+    if not files:
+        return []
+    folder = os.path.join(UPLOAD_DIR, time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(3).hex())
+    os.makedirs(folder, exist_ok=True)
+    paths, total = [], 0
+    for f in files:
+        data = base64.b64decode(f.get("data") or "")
+        total += len(data)
+        if total > MAX_UPLOAD:
+            raise ValueError("הקבצים גדולים מדי (עד 30MB בהודעה)")
+        name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", os.path.basename(f.get("name") or "file")).strip(". ") or "file"
+        path = os.path.join(folder, name)
+        with open(path, "wb") as out:
+            out.write(data)
+        paths.append(path)
+    return paths
+
+
+def with_files(text, paths):
+    if not paths:
+        return text
+    lines = "\n".join(paths)
+    return f"{text}\n\nקבצים מצורפים (קרא אותם עם הכלי Read):\n{lines}".strip()
+
+
+# ---------- מצב המנוי והמכסה ----------
+_usage_cache = {"t": 0, "data": None}
+
+
+def _oauth_get(path, token):
+    req = urllib.request.Request("https://api.anthropic.com/api/oauth/" + path, headers={
+        "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def get_usage():
+    if _usage_cache["data"] and time.time() - _usage_cache["t"] < 60:
+        return _usage_cache["data"]
+    try:
+        with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
+            token = json.load(f)["claudeAiOauth"]["accessToken"]
+        usage = _oauth_get("usage", token)
+        org = _oauth_get("profile", token).get("organization") or {}
+        def part(x):
+            return x and {"used": x.get("utilization"), "resets_at": x.get("resets_at")}
+        data = {
+            "plan": (org.get("organization_type") or "").replace("claude_", "").capitalize(),
+            "status": org.get("subscription_status"),
+            "session": part(usage.get("five_hour")),
+            "week": part(usage.get("seven_day")),
+        }
+    except Exception as e:
+        log.warning("קריאת המכסה נכשלה: %s", e)
+        data = {"error": "לא הצלחתי לקרוא את מצב המכסה כרגע"}
+    _usage_cache.update(t=time.time(), data=data)
+    return data
+
 
 # שגיאות אחרונות בשליחה, כדי להציג אותן בדף
 errors = {}
@@ -108,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, APP_HTML, "text/html; charset=utf-8")
         if url.path == "/api/threads":
             return self.json(list_threads())
+        if url.path == "/api/usage":
+            return self.json(get_usage())
         if url.path == "/api/messages":
             key = q.get("key", "")
             with state() as st:
@@ -137,14 +209,20 @@ class Handler(BaseHTTPRequestHandler):
         if not self.logged_in():
             return self.json({"error": "צריך להתחבר"}, 401)
         data = self.body()
+        if url.path in ("/api/send", "/api/new"):
+            try:
+                paths = save_files(data.get("files"))
+            except Exception as e:
+                return self.json({"error": f"צירוף הקבצים נכשל: {e}"}, 400)
+            text = with_files((data.get("text") or "").strip(), paths)
         if url.path == "/api/send":
-            key, text = (data.get("key") or "").strip(), (data.get("text") or "").strip()
+            key = (data.get("key") or "").strip()
             if not key or not text:
                 return self.json({"error": "חסר נושא או טקסט"}, 400)
             send_in_background(key, text)
             return self.json({"ok": True})
         if url.path == "/api/new":
-            title, text = (data.get("title") or "").strip(), (data.get("text") or "").strip()
+            title = (data.get("title") or "").strip()
             if not title or not text:
                 return self.json({"error": "צריך לכתוב נושא והודעה"}, 400)
             sessions.get_or_create_thread(title)
@@ -201,19 +279,26 @@ APP_HTML = r"""<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf
 #form textarea{flex:1;height:70px;padding:10px;font-size:15px;border:1px solid #ccc;border-radius:8px;resize:vertical;font-family:inherit}
 #form button{padding:0 22px;background:#c96442;color:#fff;border:0;border-radius:8px;font-size:15px;cursor:pointer}
 #empty{margin:auto;color:#888;font-size:16px;text-align:center}
+#usage{margin:0 12px 12px;padding:10px;border:1px solid #eee;border-radius:8px;font-size:13px;color:#555;line-height:1.6}
+#usage .bar{height:6px;background:#eee;border-radius:3px;overflow:hidden;margin:2px 0 6px}#usage .bar div{height:100%;background:#2a9d4b}
+#attach{padding:0 14px;background:#fff;color:#c96442;border:1px solid #c96442;border-radius:8px;font-size:20px;cursor:pointer}
+#files{padding:0 20px 6px;font-size:13px;color:#555}#files span{display:inline-block;background:#f3e7df;border-radius:12px;padding:2px 10px;margin:2px}
+#files b{cursor:pointer;margin-right:6px;color:#b00}
 #title{display:none;flex:1;padding:8px;font-size:15px;border:1px solid #ccc;border-radius:6px}
 @media(max-width:700px){body{flex-direction:column}#side{width:100%;max-height:35vh}}
 </style></head><body>
 <div id="side"><h1>📧 Claude במייל</h1>
 <button id="newbtn" onclick="newThread()">+ שיחה חדשה</button>
-<a href="../transcribe/" style="margin:0 12px 12px;padding:9px;text-align:center;border:1px solid #c96442;color:#c96442;border-radius:8px;text-decoration:none;font-size:15px">📜 תמלול כתב יד / PDF</a><div id="list"></div></div>
+<a href="../transcribe/" style="margin:0 12px 12px;padding:9px;text-align:center;border:1px solid #c96442;color:#c96442;border-radius:8px;text-decoration:none;font-size:15px">📜 תמלול כתב יד / PDF</a><div id="usage">טוען מצב מכסה...</div><div id="list"></div></div>
 <div id="main">
  <div id="head"><span class="t" id="htitle">בחר שיחה</span><input id="title" placeholder="נושא השיחה החדשה">
   <button id="closebtn" onclick="closeThread()" hidden title="סוגר את השיחה בשרת כדי לפנות זיכרון. מייל או הודעה חדשים יפתחו אותה מחדש">סגור בשרת</button>
   <button id="delbtn" onclick="deleteThread()" hidden style="color:#b00;border-color:#e3b0b0">🗑️ מחק שיחה</button></div>
  <div id="msgs"><div id="empty">בחר שיחה מהרשימה, או פתח שיחה חדשה</div></div>
  <div id="status"></div>
- <form id="form" onsubmit="send(event)"><textarea id="text" placeholder="כתוב הודעה ל-Claude..."></textarea><button>שלח</button></form>
+ <div id="files"></div>
+ <form id="form" onsubmit="send(event)"><button type="button" id="attach" title="צרף קבצים" onclick="document.getElementById('fileinp').click()">📎</button>
+  <input type="file" id="fileinp" multiple hidden onchange="addFiles(this)"><textarea id="text" placeholder="כתוב הודעה ל-Claude..."></textarea><button>שלח</button></form>
 </div>
 <script>
 let cur=null, isNew=false, lastCount=-1;
@@ -242,18 +327,32 @@ async function loadMsgs(){
  const last=d.messages[d.messages.length-1];
  document.getElementById('status').textContent=d.error?('⚠️ '+d.error):(last&&last.role=='user'?'Claude כותב תשובה...':(d.alive?'':'השיחה סגורה בשרת. הודעה חדשה תפתח אותה מחדש.'));
 }
-async function send(e){e.preventDefault();const ta=document.getElementById('text');const text=ta.value.trim();if(!text)return;
- if(isNew){const title=document.getElementById('title').value.trim();if(!title){alert('צריך לכתוב נושא');return}
-  const r=await api('api/new',{title,text});if(r.error){alert(r.error);return}ta.value='';openThread(r.key)}
- else if(cur){const r=await api('api/send',{key:cur,text});if(r.error){alert(r.error);return}ta.value='';}
+let files=[];
+function showFiles(){document.getElementById('files').innerHTML=files.map((f,i)=>`<span>📄 ${esc(f.name)}<b onclick="files.splice(${i},1);showFiles()">✕</b></span>`).join('')}
+function addFiles(inp){for(const f of inp.files)files.push(f);inp.value='';showFiles()}
+function b64(f){return new Promise((ok,bad)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=bad;r.readAsDataURL(f)})}
+async function send(e){e.preventDefault();const ta=document.getElementById('text');const text=ta.value.trim();if(!text&&!files.length)return;
+ if(isNew&&!document.getElementById('title').value.trim()){alert('צריך לכתוב נושא');return}
+ document.getElementById('status').textContent=files.length?'מעלה קבצים...':'שולח ל-Claude...';
+ const fl=await Promise.all(files.map(async f=>({name:f.name,data:await b64(f)})));
+ if(isNew){const title=document.getElementById('title').value.trim();
+  const r=await api('api/new',{title,text,files:fl});if(r.error){alert(r.error);return}ta.value='';files=[];showFiles();openThread(r.key)}
+ else if(cur){const r=await api('api/send',{key:cur,text,files:fl});if(r.error){alert(r.error);return}ta.value='';files=[];showFiles()}
  document.getElementById('status').textContent='שולח ל-Claude...';}
+function when(t){if(!t)return'';const d=new Date(t);const same=d.toDateString()==new Date().toDateString();
+ return (same?'היום':d.toLocaleDateString('he-IL',{weekday:'long'}))+' ב-'+d.toLocaleTimeString('he-IL',{hour:'2-digit',minute:'2-digit'})}
+function usageRow(name,u){if(!u)return'';const left=Math.max(0,100-Math.round(u.used));
+ return `${name}: נשארו <b>${left}%</b><div class="bar"><div style="width:${left}%;background:${left<15?'#c0392b':left<40?'#e0a030':'#2a9d4b'}"></div></div><div style="font-size:11px;color:#888;margin:-4px 0 6px">מתחדש ${when(u.resets_at)}</div>`}
+async function loadUsage(){const u=await api('api/usage');const box=document.getElementById('usage');
+ if(u.error){box.textContent='⚠️ '+u.error;return}
+ box.innerHTML=`<div>מנוי: <b>${esc(u.plan||'?')}</b> · ${u.status=='active'?'פעיל ✅':esc(u.status||'')}</div>`+usageRow('מכסה ל-5 שעות',u.session)+usageRow('מכסה שבועית',u.week)}
 async function closeThread(){if(cur&&confirm('לסגור את השיחה בשרת? היא לא תימחק, ותיפתח שוב בהודעה הבאה.')){await api('api/close',{key:cur});loadList();loadMsgs()}}
 async function deleteThread(){if(!cur||!confirm('למחוק את השיחה "'+cur+'" לגמרי? כל ההיסטוריה שלה תימחק ואי אפשר יהיה לשחזר אותה.'))return;
  const r=await api('api/delete',{key:cur});if(r.error){alert(r.error);return}
  cur=null;lastCount=-1;document.getElementById('htitle').textContent='בחר שיחה';document.getElementById('closebtn').hidden=true;document.getElementById('delbtn').hidden=true;
  document.getElementById('msgs').innerHTML='<div id="empty">השיחה נמחקה</div>';document.getElementById('status').textContent='';loadList()}
 document.getElementById('text').addEventListener('keydown',e=>{if(e.key=='Enter'&&(e.ctrlKey||e.metaKey))send(e)});
-loadList();setInterval(loadList,10000);setInterval(loadMsgs,3000);
+loadList();loadUsage();setInterval(loadList,10000);setInterval(loadUsage,120000);setInterval(loadMsgs,3000);
 </script></body></html>"""
 
 
