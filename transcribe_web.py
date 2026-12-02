@@ -323,6 +323,12 @@ async function upload(){
   if(r.status==401){location='login';return}
   const d=await r.json();if(d.error)alert(x.name+': '+d.error)}
  m.textContent='';b.disabled=false;files=[];f.value='';document.getElementById('chosen').innerHTML='';load()}
+function dt(t){if(!t)return'';const d=new Date(t*1000),p=n=>String(n).padStart(2,'0');
+ return `${d.getDate()}.${d.getMonth()+1}.${d.getFullYear()} ${p(d.getHours())}:${p(d.getMinutes())}`}
+function when(j){const a=['הועלה '+dt(j.created)];
+ if(j.started&&j.status!='queued')a.push('התחיל '+dt(j.started));
+ if(j.finished&&(j.status=='done'||j.status=='error'))a.push((j.status=='done'?'הסתיים ':'נעצר ')+dt(j.finished));
+ return a.join(' · ')}
 function dur(j){const t=(j.finished||Date.now()/1000)-(j.started||j.created);return Math.round(t/60)+' דק׳'}
 async function load(){
  const r=await fetch('api/tr/jobs');if(r.status==401){location='login';return}
@@ -338,6 +344,7 @@ async function load(){
   const mode=j.mode=='strict'?'<span class="tag">קפדני</span>':(j.mode?'<span class="tag">רגיל</span>':'');
   return `<div class="job"><div class="n">${esc(j.name)} ${mode}</div>
    <div class="s">${esc(st)}${j.status=='running'&&j.done?' · אפשר כבר להוריד את מה שמוכן':''}</div>
+   <div class="s">🕒 ${when(j)}</div>
    ${j.status=='running'?`<div class="bar"><div style="width:${pct}%"></div></div>`:''}
    ${j.error?`<div class="err">${esc(j.error)}</div>`:''}
    ${(j.warnings||[]).map(w=>`<div class="warn">⚠️ ${esc(w)}</div>`).join('')}

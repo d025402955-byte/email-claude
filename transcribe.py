@@ -611,7 +611,7 @@ def _worker():
             log.exception("תמלול נכשל")
             job = get_job(jid)
             if job:
-                job.update(status="error", error=str(e) or e.__class__.__name__)
+                job.update(status="error", error=str(e) or e.__class__.__name__, finished=time.time())
                 _save(job)
         finally:
             _current["jid"] = None
