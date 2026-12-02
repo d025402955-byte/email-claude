@@ -351,6 +351,11 @@ async function deleteThread(){if(!cur||!confirm('למחוק את השיחה "'+c
  const r=await api('api/delete',{key:cur});if(r.error){alert(r.error);return}
  cur=null;lastCount=-1;document.getElementById('htitle').textContent='בחר שיחה';document.getElementById('closebtn').hidden=true;document.getElementById('delbtn').hidden=true;
  document.getElementById('msgs').innerHTML='<div id="empty">השיחה נמחקה</div>';document.getElementById('status').textContent='';loadList()}
+// הדבקת קבצים ותמונות עם Ctrl+V (בכל מקום בדף)
+document.addEventListener('paste',e=>{const fl=[...(e.clipboardData?.files||[])];if(!fl.length)return;e.preventDefault();
+ const st=new Date().toTimeString().slice(0,8).replace(/:/g,'');
+ fl.forEach((f,i)=>{if(f.name=='image.png'||!f.name){const ext=(f.type.split('/')[1]||'png');f=new File([f],`הדבקה-${st}${fl.length>1?'-'+(i+1):''}.${ext}`,{type:f.type})}files.push(f)});
+ showFiles();document.getElementById('status').textContent='📎 הקובץ צורף. כתוב הודעה ולחץ שלח'});
 document.getElementById('text').addEventListener('keydown',e=>{if(e.key=='Enter'&&(e.ctrlKey||e.metaKey))send(e)});
 loadList();loadUsage();setInterval(loadList,10000);setInterval(loadUsage,120000);setInterval(loadMsgs,3000);
 </script></body></html>"""
