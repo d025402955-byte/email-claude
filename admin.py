@@ -153,6 +153,12 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/api/close":
             sessions.close(data.get("key", ""))
             return self.json({"ok": True})
+        if url.path == "/api/delete":
+            key = data.get("key", "")
+            if not sessions.delete(key):
+                return self.json({"error": "השיחה לא נמצאה"}, 404)
+            errors.pop(key, None)
+            return self.json({"ok": True})
         self.json({"error": "לא נמצא"}, 404)
 
 
@@ -203,7 +209,8 @@ APP_HTML = r"""<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf
 <a href="../transcribe/" style="margin:0 12px 12px;padding:9px;text-align:center;border:1px solid #c96442;color:#c96442;border-radius:8px;text-decoration:none;font-size:15px">📜 תמלול כתב יד / PDF</a><div id="list"></div></div>
 <div id="main">
  <div id="head"><span class="t" id="htitle">בחר שיחה</span><input id="title" placeholder="נושא השיחה החדשה">
-  <button id="closebtn" onclick="closeThread()" hidden title="סוגר את השיחה בשרת כדי לפנות זיכרון. מייל או הודעה חדשים יפתחו אותה מחדש">סגור בשרת</button></div>
+  <button id="closebtn" onclick="closeThread()" hidden title="סוגר את השיחה בשרת כדי לפנות זיכרון. מייל או הודעה חדשים יפתחו אותה מחדש">סגור בשרת</button>
+  <button id="delbtn" onclick="deleteThread()" hidden style="color:#b00;border-color:#e3b0b0">🗑️ מחק שיחה</button></div>
  <div id="msgs"><div id="empty">בחר שיחה מהרשימה, או פתח שיחה חדשה</div></div>
  <div id="status"></div>
  <form id="form" onsubmit="send(event)"><textarea id="text" placeholder="כתוב הודעה ל-Claude..."></textarea><button>שלח</button></form>
@@ -222,10 +229,10 @@ async function loadList(){
 }
 function openThread(k){cur=k;isNew=false;lastCount=-1;
  document.getElementById('htitle').style.display='';document.getElementById('title').style.display='none';
- document.getElementById('htitle').textContent=(k.startsWith('📞')?'':'📧 ')+k;document.getElementById('closebtn').hidden=false;loadMsgs();loadList()}
+ document.getElementById('htitle').textContent=(k.startsWith('📞')?'':'📧 ')+k;document.getElementById('closebtn').hidden=false;document.getElementById('delbtn').hidden=false;loadMsgs();loadList()}
 function newThread(){cur=null;isNew=true;
  document.getElementById('htitle').style.display='none';const t=document.getElementById('title');t.style.display='block';t.value='';t.focus();
- document.getElementById('closebtn').hidden=true;document.getElementById('msgs').innerHTML='<div id="empty">כתוב נושא למעלה והודעה למטה. השיחה תופיע גם באתר ובאפליקציה, ואפשר יהיה להמשיך אותה גם במייל עם אותו נושא.</div>';document.getElementById('status').textContent=''}
+ document.getElementById('closebtn').hidden=true;document.getElementById('delbtn').hidden=true;document.getElementById('msgs').innerHTML='<div id="empty">כתוב נושא למעלה והודעה למטה. השיחה תופיע גם באתר ובאפליקציה, ואפשר יהיה להמשיך אותה גם במייל עם אותו נושא.</div>';document.getElementById('status').textContent=''}
 async function loadMsgs(){
  if(!cur)return;const d=await api('api/messages?key='+encodeURIComponent(cur));
  const box=document.getElementById('msgs');
@@ -241,6 +248,10 @@ async function send(e){e.preventDefault();const ta=document.getElementById('text
  else if(cur){const r=await api('api/send',{key:cur,text});if(r.error){alert(r.error);return}ta.value='';}
  document.getElementById('status').textContent='שולח ל-Claude...';}
 async function closeThread(){if(cur&&confirm('לסגור את השיחה בשרת? היא לא תימחק, ותיפתח שוב בהודעה הבאה.')){await api('api/close',{key:cur});loadList();loadMsgs()}}
+async function deleteThread(){if(!cur||!confirm('למחוק את השיחה "'+cur+'" לגמרי? כל ההיסטוריה שלה תימחק ואי אפשר יהיה לשחזר אותה.'))return;
+ const r=await api('api/delete',{key:cur});if(r.error){alert(r.error);return}
+ cur=null;lastCount=-1;document.getElementById('htitle').textContent='בחר שיחה';document.getElementById('closebtn').hidden=true;document.getElementById('delbtn').hidden=true;
+ document.getElementById('msgs').innerHTML='<div id="empty">השיחה נמחקה</div>';document.getElementById('status').textContent='';loadList()}
 document.getElementById('text').addEventListener('keydown',e=>{if(e.key=='Enter'&&(e.ctrlKey||e.metaKey))send(e)});
 loadList();setInterval(loadList,10000);setInterval(loadMsgs,3000);
 </script></body></html>"""

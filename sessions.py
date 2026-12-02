@@ -83,7 +83,8 @@ def send(key, text):
             start_session(key, thread)
         _paste(thread["tmux"], text)
     with state() as st:
-        st["threads"][key]["updated"] = time.time()
+        if key in st["threads"]:  # ייתכן שהשיחה נמחקה בינתיים
+            st["threads"][key]["updated"] = time.time()
 
 
 def close(key):
@@ -91,6 +92,23 @@ def close(key):
         thread = st["threads"].get(key)
     if thread and tmux_alive(thread["tmux"]):
         tmux("kill-session", "-t", thread["tmux"], check=False)
+
+
+def delete(key):
+    """מוחק שיחה לגמרי: סוגר אותה, מוריד מהרשימה ומוחק את קובץ ההיסטוריה."""
+    with _lock:
+        with state() as st:
+            thread = st["threads"].pop(key, None)
+            st["pending"].pop(key, None)
+        if not thread:
+            return False
+        if tmux_alive(thread["tmux"]):
+            tmux("kill-session", "-t", thread["tmux"], check=False)
+        path = transcript_path(thread.get("session_id"))
+        if path:
+            os.unlink(path)
+        log.info("השיחה '%s' נמחקה", key)
+        return True
 
 
 # ---------- קריאת השיחה מהקובץ ש-Claude Code שומר ----------
