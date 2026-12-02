@@ -113,7 +113,7 @@ def handle_message(msg):
             "time": time.time(),
         })
     sessions.get_or_create_thread(key)
-    sessions.send(key, f"{sessions.EMAIL_MARK}\n{question}")
+    sessions.send(key, f"{sessions.EMAIL_MARK}\n{question}\n\n{sessions.LANG_NOTE}")
     log.info("השאלה נשלחה לשיחה '%s'", key)
 
 

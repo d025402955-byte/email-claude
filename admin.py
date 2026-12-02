@@ -107,7 +107,7 @@ errors = {}
 def send_in_background(key, text):
     def run():
         try:
-            sessions.send(key, f"{sessions.WEB_MARK}\n{text}")
+            sessions.send(key, f"{sessions.WEB_MARK}\n{text}\n\n{sessions.LANG_NOTE}")
             errors.pop(key, None)
         except Exception as e:
             log.exception("שליחה מדף הניהול נכשלה")

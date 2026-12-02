@@ -20,6 +20,9 @@ _lock = threading.Lock()
 EMAIL_MARK = "[שאלה שהגיעה במייל]"
 WEB_MARK = "[הודעה מדף הניהול]"
 PHONE_MARK = "[שאלה בטלפון]"
+# תזכורת שמצורפת לכל הודעה מדף הניהול ומהמייל, כדי ש-Claude יענה תמיד בעברית גם בשיחות ארוכות.
+# לא מוצגת בדף הניהול (read_messages מסיר אותה).
+LANG_NOTE = "(תזכורת: ענה בעברית בלבד - כל משפט, גם עדכונים קצרים באמצע העבודה. המשתמש לא קורא אנגלית.)"
 
 
 def tmux(*args, check=True):
@@ -151,6 +154,7 @@ def read_messages(session_id, limit=200):
                 continue
             source = "site"
             if kind == "user":
+                text = text.replace("\n\n" + LANG_NOTE, "").strip()
                 if text.startswith(EMAIL_MARK):
                     source, text = "email", text[len(EMAIL_MARK):].strip()
                 elif text.startswith(WEB_MARK):
