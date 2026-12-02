@@ -257,13 +257,21 @@ def _fix_orientation(page, n):
     for f in names:
         os.remove(os.path.join(d, f))
     how = ORIENTATIONS.get(choice)
-    if how:
-        log.info("עמוד %s: התמונה לא הייתה ישרה (%s) - מתקן", n, how)
-        with Image.open(path) as im:
-            im = im.transpose(getattr(Image.Transpose, how))
-        im.save(path)
-        page["files"] = _render_page(im, d)
+    _apply_orientation(page, n, how)
     return how
+
+
+def _apply_orientation(page, n, how):
+    """מסובב את העמוד לפי כיוון שכבר נקבע (בלי לשאול את Claude)."""
+    if not how:
+        return
+    from PIL import Image
+    path = os.path.join(page["dir"], "orig.png")
+    log.info("עמוד %s: התמונה לא הייתה ישרה (%s) - מתקן", n, how)
+    with Image.open(path) as im:
+        im = im.transpose(getattr(Image.Transpose, how))
+    im.save(path)
+    page["files"] = _render_page(im, page["dir"])
 
 
 # ---------- שלושת השלבים ----------
@@ -523,11 +531,13 @@ def _process(jid):
         job["step"] = text
         _save(job)
 
-    # 1. כיוון כל העמודים (צריך לפני לימוד כתב היד)
-    for n, page in enumerate(pages, 1):
-        status(f"בדיקת כיוון התמונה: עמוד {n} מתוך {len(pages)}")
-        if _fix_orientation(page, n):
-            job["warnings"].append(f"עמוד {n}: התמונה הייתה הפוכה או מסובבת, והיא סובבה אוטומטית")
+    # 1. כיוון הדף: נבדק רק בעמוד הראשון, ושאר העמודים מסובבים באותו אופן (חוסך מכסה)
+    status("בדיקת כיוון התמונה (עמוד ראשון)")
+    how = _fix_orientation(pages[0], 1)
+    for n, page in enumerate(pages[1:], 2):
+        _apply_orientation(page, n, how)
+    if how:
+        job["warnings"].append("התמונה הייתה הפוכה או מסובבת, וכל העמודים סובבו אוטומטית לפי העמוד הראשון")
 
     # 2. לימוד כתב היד של הכותב מתוך המסמך
     status("לומד את כתב היד של הכותב")
