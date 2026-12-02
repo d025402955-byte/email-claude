@@ -6,12 +6,17 @@
 או בקישור האישי: /transcribe/login?key=<ADMIN_LINK_KEY>. מאחורי Caddy בנתיב /transcribe/.
 """
 
+import email.utils
 import hashlib
 import hmac
 import json
 import os
+import re
+import smtplib
+import ssl
 import time
 import urllib.parse
+from email.message import EmailMessage
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -27,6 +32,60 @@ TOKEN = hmac.new(PASSWORD.encode(), b"email-claude-admin", hashlib.sha256).hexdi
 LINK_KEY = cfg("ADMIN_LINK_KEY", "")
 TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
          ".webp": "image/webp", ".gif": "image/gif", ".tif": "image/tiff", ".tiff": "image/tiff", ".bmp": "image/bmp"}
+MAX_MAIL = 18 * 1024 * 1024  # Gmail מגביל ל-25MB אחרי קידוד, כלומר כ-18MB של קבצים
+EMAIL_RE = re.compile(r"[^@\s<>,;\"']+@[^@\s<>,;\"']+\.[A-Za-z]{2,}")
+
+
+def send_job_email(jid, to, items):
+    """שולח את קבצי העבודה (תמלול מדויק / עם פענוח / המקור) כצרופות, מכתובת המייל של הבוט."""
+    job = transcribe.get_job(jid)
+    if not job:
+        raise ValueError("העבודה לא נמצאה")
+    to = (to or "").strip()
+    if not EMAIL_RE.fullmatch(to):
+        raise ValueError("כתובת המייל לא תקינה")
+    base = job["name"].rsplit(".", 1)[0]
+    files = []
+    if "exact" in items and transcribe.output_path(jid, "exact"):
+        files.append((transcribe.output_path(jid, "exact"), f"{base} - תמלול מדויק.txt"))
+    if "expanded" in items and job.get("expand") and transcribe.output_path(jid, "expanded"):
+        files.append((transcribe.output_path(jid, "expanded"), f"{base} - עם פענוח ראשי תיבות.txt"))
+    if "original" in items and transcribe.source_path(jid):
+        files.append((transcribe.source_path(jid), job["name"]))
+    if not files:
+        raise ValueError("אין קבצים לשליחה (אולי התמלול עוד לא הסתיים)")
+    if sum(os.path.getsize(f) for f, _ in files) > MAX_MAIL:
+        raise ValueError("הקבצים גדולים מדי למייל (עד כ-18MB). נסה לשלוח בלי המקור.")
+    msg = EmailMessage()
+    msg["From"] = common.EMAIL_ADDRESS
+    msg["To"] = to
+    msg["Subject"] = f"תמלול: {job['name']}"
+    msg["Date"] = email.utils.formatdate(localtime=True)
+    msg["Message-ID"] = email.utils.make_msgid()
+    msg["X-Email-Claude-Bot"] = "1"  # כדי שהבוט לא יענה לעצמו
+    lines = [f"מצורפים הקבצים של התמלול: {job['name']}", ""]
+    lines += [f"- {name}" for _, name in files]
+    if job.get("warnings"):
+        lines += ["", "הערות:"] + [f"- {w}" for w in job["warnings"]]
+    msg.set_content("\n".join(lines))
+    for path, name in files:
+        ext = os.path.splitext(path)[1].lower()
+        ctype = "text/plain" if ext == ".txt" else TYPES.get(ext, "application/octet-stream")
+        maintype, subtype = ctype.split("/")
+        with open(path, "rb") as f:
+            data = f.read()
+        if maintype == "text":
+            msg.add_attachment(data.decode("utf-8"), subtype=subtype, filename=name)
+        else:
+            msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
+    ctx = ssl.create_default_context()
+    with smtplib.SMTP_SSL(common.SMTP_HOST, common.SMTP_PORT, context=ctx, timeout=120) as smtp:
+        smtp.login(common.EMAIL_ADDRESS, common.EMAIL_PASSWORD)
+        smtp.send_message(msg)
+    log.info("עבודה %s נשלחה במייל (%d קבצים)", jid, len(files))
+    return len(files)
+
+
 COOKIE = f"auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
 
 
@@ -67,6 +126,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, TRANSCRIBE_HTML, "text/html; charset=utf-8")
         if url.path == "/api/tr/jobs":
             return self.json(transcribe.list_jobs())
+        if url.path == "/api/tr/mailto":
+            return self.json({"to": (common.ALLOWED_SENDERS or [""])[0]})
         if url.path in ("/api/tr/download", "/api/tr/view"):
             job = transcribe.get_job(q.get("id", ""))
             path = job and transcribe.output_path(job["id"], q.get("kind", ""))
@@ -138,6 +199,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"ok": transcribe.delete_job(data.get("id", ""))})
         if url.path == "/api/tr/delete_finished":
             return self.json({"ok": True, "deleted": transcribe.delete_finished()})
+        if url.path == "/api/tr/email":
+            data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            try:
+                sent = send_job_email(data.get("id", ""), data.get("to", ""), data.get("items") or [])
+            except ValueError as e:
+                return self.json({"error": str(e)}, 400)
+            except Exception as e:
+                log.exception("שליחת מייל נכשלה")
+                return self.json({"error": f"השליחה נכשלה: {e}"}, 500)
+            return self.json({"ok": True, "files": sent})
         self.json({"error": "לא נמצא"}, 404)
 
 
@@ -192,6 +263,12 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
 .row .img.zoom img{width:220%;cursor:zoom-out}
 .row pre{margin:0;max-height:none}
 .ph{grid-column:1/-1;font-weight:bold;color:#8a4a30;border-bottom:1px solid #e5d5c8;padding-bottom:4px}
+.mail{padding:4px 12px;background:#fff;color:#c96442;border:1px solid #c96442;border-radius:6px;font-size:13px;cursor:pointer}
+#mbox{position:fixed;inset:0;background:#0005;z-index:20;display:flex;align-items:center;justify-content:center;padding:16px}
+#mbox[hidden]{display:none}
+#mbox .in{background:#fff;border-radius:12px;padding:20px;width:100%;max-width:420px}
+#mbox input[type=email]{width:100%;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px;direction:ltr;text-align:left}
+#mbox .bt{display:flex;gap:10px;margin-top:14px;align-items:center}
 @media(max-width:800px){.row{grid-template-columns:1fr}.row .img{position:static;max-height:60vh}}
 </style></head><body><div class="wrap">
 
@@ -214,6 +291,15 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
 </div>
 <div class="card"><div class="jh"><b>עבודות</b><button class="del" id="delall" onclick="delFinished()" hidden>🗑 מחק את כל העבודות שהסתיימו</button></div><div id="jobs"></div></div>
 </div>
+<div id="mbox" hidden><div class="in"><b>✉️ שליחת הקבצים במייל</b>
+ <div class="s" id="mname"></div>
+ <label>לכתובת:<input type="email" id="mto" placeholder="name@example.com"></label>
+ <label><input type="checkbox" id="m_exact" checked> תמלול מדויק</label>
+ <label id="m_exp_l"><input type="checkbox" id="m_expanded" checked> תמלול עם פענוח ראשי תיבות</label>
+ <label><input type="checkbox" id="m_original" checked> הקובץ המקורי</label>
+ <div class="bt"><button id="msend" onclick="sendMail()">שלח</button>
+  <button class="del" style="color:#555;border-color:#ccc" onclick="closeMail()">ביטול</button><span id="mmsg"></span></div>
+</div></div>
 <div id="cmp" hidden><div id="cmph"><b id="ctitle"></b>
  <span id="kinds"></span>
  <a id="corig" target="_blank">פתח את המקור</a>
@@ -255,7 +341,7 @@ async function load(){
    ${j.status=='running'?`<div class="bar"><div style="width:${pct}%"></div></div>`:''}
    ${j.error?`<div class="err">${esc(j.error)}</div>`:''}
    ${(j.warnings||[]).map(w=>`<div class="warn">⚠️ ${esc(w)}</div>`).join('')}
-   <div class="a">${links}${orig}<button class="del" onclick="del('${j.id}','${j.status}')">🗑 מחק</button></div></div>`}).join('')||'<div class="s">אין עדיין עבודות</div>'}
+   <div class="a">${links}${orig}${j.done||j.status!='running'?`<button class="mail" onclick="openMail('${j.id}')">✉️ שלח במייל</button>`:''}<button class="del" onclick="del('${j.id}','${j.status}')">🗑 מחק</button></div></div>`}).join('')||'<div class="s">אין עדיין עבודות</div>'}
 let jobsById={};
 async function view(id,kind){
  const j=jobsById[id];if(!j)return;kind=kind||(j.expand?'expanded':'exact');
@@ -276,6 +362,33 @@ async function delFinished(){if(!confirm('למחוק את כל העבודות ש
  await fetch('api/tr/delete_finished',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});load()}
 async function del(id,st){if(!confirm(st=='running'?'התמלול עדיין רץ. לעצור אותו ולמחוק את העבודה ואת הקבצים שלה?':'למחוק את העבודה ואת הקבצים שלה?'))return;
  await fetch('api/tr/delete',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id})});load()}
+let mailId=null,mailDefault='';
+fetch('api/tr/mailto').then(r=>r.json()).then(d=>mailDefault=d.to||'').catch(()=>{});
+function openMail(id){const j=jobsById[id];if(!j)return;mailId=id;
+ let last='';try{last=localStorage.getItem('mailto')||''}catch(e){}
+ document.getElementById('mto').value=last||mailDefault;
+ document.getElementById('mname').textContent=j.name;
+ const has=!!j.done;
+ for(const k of ['exact','expanded']){const c=document.getElementById('m_'+k);c.disabled=!has;c.checked=has}
+ document.getElementById('m_exp_l').hidden=!j.expand;
+ document.getElementById('m_original').checked=true;
+ document.getElementById('mmsg').textContent=has&&j.status=='running'?'התמלול עוד רץ - יישלח מה שמוכן עד עכשיו':'';
+ document.getElementById('msend').disabled=false;
+ document.getElementById('mbox').hidden=false;document.getElementById('mto').focus()}
+function closeMail(){document.getElementById('mbox').hidden=true}
+async function sendMail(){
+ const to=document.getElementById('mto').value.trim(),m=document.getElementById('mmsg'),b=document.getElementById('msend');
+ const items=['exact','expanded','original'].filter(k=>{const c=document.getElementById('m_'+k);return c.checked&&!c.disabled&&!c.closest('label').hidden});
+ if(!to){alert('כתוב כתובת מייל');return}if(!items.length){alert('בחר לפחות קובץ אחד');return}
+ b.disabled=true;m.textContent='שולח...';
+ try{const r=await fetch('api/tr/email',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:mailId,to,items})});
+  if(r.status==401){location='login';return}
+  const d=await r.json();
+  if(d.error){m.textContent='';alert(d.error);b.disabled=false;return}
+  try{localStorage.setItem('mailto',to)}catch(e){}
+  m.textContent='✅ נשלח';setTimeout(closeMail,1200)}
+ catch(e){m.textContent='';alert('השליחה נכשלה');b.disabled=false}}
+document.addEventListener('keydown',e=>{if(e.key=='Escape')closeMail()});
 load();setInterval(load,5000);
 </script></body></html>"""
 
