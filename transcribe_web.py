@@ -162,6 +162,15 @@ def set_password(name, password):
         _save_users(users)
 
 
+def set_blocked(name, blocked):
+    with _users_lock:
+        users = _load_users()
+        if name not in users:
+            raise ValueError("המשתמש לא נמצא")
+        users[name]["blocked"] = bool(blocked)
+        _save_users(users)
+
+
 def remove_user(name):
     with _users_lock:
         users = _load_users()
@@ -187,7 +196,8 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return None
             u = _load_users().get(name)
-            if u and hmac.compare_digest(_user_cookie(name, u["pw"]).split(";")[0], f"trauth={enc}.{sig}"):
+            if u and not u.get("blocked") and \
+                    hmac.compare_digest(_user_cookie(name, u["pw"]).split(";")[0], f"trauth={enc}.{sig}"):
                 return ("user", name)
         return None
 
@@ -249,7 +259,8 @@ class Handler(BaseHTTPRequestHandler):
             counts = {}
             for j in transcribe.list_jobs():
                 counts[j.get("owner", "")] = counts.get(j.get("owner", ""), 0) + 1
-            return self.json([{"name": n, "created": u.get("created"), "jobs": counts.get(n, 0)}
+            return self.json([{"name": n, "created": u.get("created"), "jobs": counts.get(n, 0),
+                               "blocked": bool(u.get("blocked"))}
                               for n, u in sorted(users.items())])
         if url.path == "/api/tr/mailto":
             return self.json({"to": (common.ALLOWED_SENDERS or [""])[0] if admin else ""})
@@ -311,6 +322,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 u = _load_users().get(name)
                 if u and _check_pw(password, u["pw"]):
+                    if u.get("blocked"):
+                        return self.reply(302, "", headers={"Location": "login?blocked=1"})
                     return self.reply(302, "", headers={"Location": "./", "Set-Cookie": _user_cookie(name, u["pw"])})
             time.sleep(2)  # האטה מול ניחוש סיסמאות
             return self.reply(302, "", headers={"Location": "login?bad=1"})
@@ -359,6 +372,8 @@ class Handler(BaseHTTPRequestHandler):
                     add_user(data.get("name", ""), data.get("password", ""))
                 elif url.path == "/api/tr/users/password":
                     set_password(data.get("name", ""), data.get("password", ""))
+                elif url.path == "/api/tr/users/block":
+                    set_blocked(data.get("name", ""), data.get("blocked"))
                 elif url.path == "/api/tr/users/delete":
                     if not remove_user(data.get("name", "")):
                         raise ValueError("המשתמש לא נמצא")
@@ -379,11 +394,13 @@ button{width:100%;padding:10px;font-size:16px;background:#c96442;color:#fff;bord
 .bad{color:#b00;font-size:14px;margin-bottom:8px}small{display:block;color:#888;margin:-6px 0 12px}</style></head><body>
 <form method="post" action="login"><h1>📜 תמלול כתבי יד - כניסה</h1>
 <div class="bad" id="bad" hidden>שם המשתמש או הסיסמה שגויים</div>
+<div class="bad" id="blk" hidden>החשבון שלך חסום. פנה למנהל.</div>
 <input name="username" placeholder="שם משתמש" autocomplete="username" autocapitalize="none" autofocus>
 <small>מנהל: השאר ריק</small>
 <input type="password" name="password" placeholder="סיסמה" autocomplete="current-password">
 <button>כניסה</button></form>
-<script>if(location.search.includes('bad'))document.getElementById('bad').hidden=false</script></body></html>"""
+<script>if(location.search.includes('bad'))document.getElementById('bad').hidden=false;
+if(location.search.includes('blocked'))document.getElementById('blk').hidden=false</script></body></html>"""
 
 
 TRANSCRIBE_HTML = r"""<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8">
@@ -437,6 +454,8 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
 .users .addf{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin:10px 0}
 .users .ur{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid #f0f0f0;font-size:14px}
 .users .ur b{flex:1;min-width:100px}
+.users .ur.blocked b{color:#999;text-decoration:line-through}
+.users .blk{display:inline-flex;align-items:center;gap:4px;margin:0;color:#b33;cursor:pointer}
 .owner{display:inline-block;font-size:12px;background:#e8eef7;color:#3a5a8a;border-radius:10px;padding:1px 8px;margin-right:6px;font-weight:normal}
 @media(max-width:600px){.users .addf{grid-template-columns:1fr}}
 @media(max-width:800px){.row{grid-template-columns:1fr}.row .img{position:static;max-height:60vh}}
@@ -464,7 +483,7 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
 <div class="card"><div class="jh"><b>עבודות</b><button class="del" id="delall" onclick="delFinished()" hidden>🗑 מחק את כל העבודות שהסתיימו</button></div><div id="jobs"></div></div>
 </div>
 <div class="card users" id="users" hidden><b>👥 משתמשים</b>
- <div class="note">כל משתמש נכנס לדף הזה עם שם המשתמש והסיסמה שלו, ורואה רק את העבודות שהוא העלה. הוא לא רואה את המכסה ואת רשימת המשתמשים. כולם חולקים את אותה מכסה ואותו תור.</div>
+ <div class="note">כל משתמש נכנס לדף הזה עם שם המשתמש והסיסמה שלו, ורואה רק את העבודות שהוא העלה. הוא לא רואה את המכסה ואת רשימת המשתמשים. כולם חולקים את אותה מכסה ואותו תור. סימון "חסום" מנתק את המשתמש מיד ומונע ממנו להיכנס, עד שמורידים את הסימון.</div>
  <div class="addf"><input id="nu" placeholder="שם משתמש חדש" autocapitalize="none"><input id="np" placeholder="סיסמה (לפחות 6 תווים)"><button onclick="addUser()">הוסף</button></div>
  <div id="ulist"></div></div>
 <div id="mbox" hidden><div class="in"><b>✉️ שליחת הקבצים במייל</b>
@@ -587,7 +606,8 @@ async function loadUsage(){const box=document.getElementById('usage');
  catch(e){box.textContent='⚠️ לא הצלחתי לקרוא את מצב המכסה'}}
 async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return r.json()}
 async function loadUsers(){const l=await (await fetch('api/tr/users')).json();
- document.getElementById('ulist').innerHTML=l.map(u=>`<div class="ur"><b>👤 ${esc(u.name)}</b><span class="s">${u.jobs} עבודות · נוצר ${dt(u.created)}</span>
+ document.getElementById('ulist').innerHTML=l.map(u=>`<div class="ur${u.blocked?' blocked':''}"><b>👤 ${esc(u.name)}</b><span class="s">${u.jobs} עבודות · נוצר ${dt(u.created)}</span>
+  <label class="blk"><input type="checkbox" ${u.blocked?'checked':''} onchange="blockUser('${esc(u.name)}',this)"> 🚫 חסום</label>
   <button class="mail" onclick="pwUser('${esc(u.name)}')">🔑 סיסמה חדשה</button><button class="del" onclick="delUser('${esc(u.name)}')">🗑 מחק</button></div>`).join('')||'<div class="s">אין עדיין משתמשים</div>'}
 async function addUser(){const n=document.getElementById('nu'),p=document.getElementById('np');
  const d=await post('api/tr/users/add',{name:n.value,password:p.value});if(d.error){alert(d.error);return}
@@ -595,6 +615,9 @@ async function addUser(){const n=document.getElementById('nu'),p=document.getEle
  n.value='';p.value='';loadUsers()}
 async function pwUser(n){const p=prompt('סיסמה חדשה עבור '+n+' (לפחות 6 תווים). המשתמש ינותק ויצטרך להיכנס שוב:');if(!p)return;
  const d=await post('api/tr/users/password',{name:n,password:p});alert(d.error||'הסיסמה שונתה')}
+async function blockUser(n,c){
+ const d=await post('api/tr/users/block',{name:n,blocked:c.checked});
+ if(d.error){alert(d.error);c.checked=!c.checked}loadUsers()}
 async function delUser(n){if(!confirm('למחוק את המשתמש '+n+'? הוא ינותק מיד. העבודות שלו יישארו, ואתה תמשיך לראות אותן.'))return;
  const d=await post('api/tr/users/delete',{name:n});if(d.error)alert(d.error);loadUsers()}
 (async()=>{try{me=await (await fetch('api/tr/me')).json()}catch(e){}
