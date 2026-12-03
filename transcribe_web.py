@@ -247,8 +247,6 @@ class Handler(BaseHTTPRequestHandler):
                 jobs = [j for j in jobs if j.get("owner", "") == self.uname]
             return self.json(jobs)
         if url.path == "/api/tr/usage":
-            if not admin:
-                return self.json({"error": "רק למנהל"}, 403)
             return self.json(common.get_usage())
         if url.path == "/api/tr/users":
             if not admin:
@@ -481,7 +479,7 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
 <div class="card"><div class="jh"><b>עבודות</b><button class="del" id="delall" onclick="delFinished()" hidden>🗑 מחק את כל העבודות שהסתיימו</button></div><div id="jobs"></div></div>
 </div>
 <div class="card users" id="users" hidden><b>👥 משתמשים</b>
- <div class="note">כל משתמש נכנס לדף הזה עם שם המשתמש והסיסמה שלו, ורואה רק את העבודות שהוא העלה. הוא לא רואה את המכסה ואת רשימת המשתמשים. כולם חולקים את אותה מכסה ואותו תור. סימון "חסום" מנתק את המשתמש מיד ומונע ממנו להיכנס, עד שמורידים את הסימון.</div>
+ <div class="note">כל משתמש נכנס לדף הזה עם שם המשתמש והסיסמה שלו, ורואה רק את העבודות שהוא העלה. הוא רואה את יתרת המכסה, אבל לא את רשימת המשתמשים. כולם חולקים את אותה מכסה ואותו תור. סימון "חסום" מנתק את המשתמש מיד ומונע ממנו להיכנס, עד שמורידים את הסימון.</div>
  <div class="addf"><input id="nu" placeholder="שם משתמש חדש" autocapitalize="none"><input id="np" placeholder="סיסמה (לפחות 6 תווים)"><button onclick="addUser()">הוסף</button></div>
  <div id="ulist"></div></div>
 <div id="mbox" hidden><div class="in"><b>✉️ שליחת הקבצים במייל</b>
@@ -621,8 +619,8 @@ async function delUser(n){if(!confirm('למחוק את המשתמש '+n+'? הו�
 (async()=>{try{me=await (await fetch('api/tr/me')).json()}catch(e){}
  if(me.error){location='login';return}
  document.getElementById('who').textContent=me.role=='admin'?'מחובר כמנהל':'מחובר כ: '+me.name;
- if(me.role=='admin'){document.getElementById('usage').hidden=false;document.getElementById('users').hidden=false;
-  loadUsage();setInterval(loadUsage,120000);loadUsers()}
+ document.getElementById('usage').hidden=false;loadUsage();setInterval(loadUsage,120000);
+ if(me.role=='admin'){document.getElementById('users').hidden=false;loadUsers()}
  load();setInterval(load,5000)})();
 </script></body></html>"""
 
