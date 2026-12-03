@@ -5,3 +5,4 @@ state.lock
 __pycache__/
 transcribe_jobs/
 work/uploads/
+transcribe_users.json

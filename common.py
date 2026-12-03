@@ -10,6 +10,8 @@ import os
 import smtplib
 import ssl
 import sys
+import time
+import urllib.request
 from email.mime.text import MIMEText
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -104,3 +106,37 @@ def send_email(to_addr, subject, body, in_reply_to=None, references=None):
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, context=ctx, timeout=60) as s:
         s.login(EMAIL_ADDRESS, EMAIL_PASSWORD)
         s.send_message(msg)
+
+
+# ---------- מצב המנוי והמכסה ----------
+_usage_cache = {"t": 0, "data": None}
+
+
+def _oauth_get(path, token):
+    req = urllib.request.Request("https://api.anthropic.com/api/oauth/" + path, headers={
+        "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        return json.load(r)
+
+
+def get_usage():
+    if _usage_cache["data"] and time.time() - _usage_cache["t"] < 60:
+        return _usage_cache["data"]
+    try:
+        with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
+            token = json.load(f)["claudeAiOauth"]["accessToken"]
+        usage = _oauth_get("usage", token)
+        org = _oauth_get("profile", token).get("organization") or {}
+        def part(x):
+            return x and {"used": x.get("utilization"), "resets_at": x.get("resets_at")}
+        data = {
+            "plan": (org.get("organization_type") or "").replace("claude_", "").capitalize(),
+            "status": org.get("subscription_status"),
+            "session": part(usage.get("five_hour")),
+            "week": part(usage.get("seven_day")),
+        }
+    except Exception as e:
+        get_logger("usage").warning("קריאת המכסה נכשלה: %s", e)
+        data = {"error": "לא הצלחתי לקרוא את מצב המכסה כרגע"}
+    _usage_cache.update(t=time.time(), data=data)
+    return data

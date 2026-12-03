@@ -6,6 +6,7 @@
 או בקישור האישי: /transcribe/login?key=<ADMIN_LINK_KEY>. מאחורי Caddy בנתיב /transcribe/.
 """
 
+import base64
 import email.utils
 import hashlib
 import hmac
@@ -14,6 +15,7 @@ import os
 import re
 import smtplib
 import ssl
+import threading
 import time
 import urllib.parse
 from email.message import EmailMessage
@@ -87,15 +89,114 @@ def send_job_email(jid, to, items):
 
 
 COOKIE = f"auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+LOGOUT_COOKIES = ["auth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
+                  "trauth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"]
+
+# ---------- משתמשים ----------
+# כל משתמש רואה רק את העבודות שלו. המנהל (סיסמת דף הניהול) רואה הכל, את המכסה, ומנהל את המשתמשים.
+USERS_FILE = os.path.join(common.HERE, "transcribe_users.json")
+USERNAME_RE = re.compile(r"[\w.\-]{2,32}")
+ADMIN_NAMES = ("", "admin", "מנהל")
+_users_lock = threading.Lock()
+
+
+def _load_users():
+    try:
+        with open(USERS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+
+
+def _save_users(users):
+    tmp = USERS_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(users, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, USERS_FILE)
+
+
+def _hash_pw(password, salt=None):
+    salt = salt or os.urandom(16).hex()
+    h = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt), 200_000).hex()
+    return f"{salt}${h}"
+
+
+def _check_pw(password, stored):
+    salt, _ = stored.split("$", 1)
+    return hmac.compare_digest(_hash_pw(password, salt), stored)
+
+
+def _norm_name(name):
+    return (name or "").strip().lower()
+
+
+def _user_cookie(name, pw_hash):
+    # החתימה תלויה בסיסמה: שינוי סיסמה או מחיקת המשתמש מנתקים אותו מיד
+    sig = hmac.new(PASSWORD.encode(), f"tr-user|{name}|{pw_hash}".encode(), hashlib.sha256).hexdigest()
+    enc = base64.urlsafe_b64encode(name.encode()).decode().rstrip("=")
+    return f"trauth={enc}.{sig}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+
+
+def add_user(name, password):
+    name = _norm_name(name)
+    if name in ADMIN_NAMES or not USERNAME_RE.fullmatch(name):
+        raise ValueError("שם משתמש לא תקין: 2 עד 32 תווים, אותיות (עברית או אנגלית), ספרות, נקודה, מקף או קו תחתון")
+    if len(password or "") < 6:
+        raise ValueError("הסיסמה צריכה להיות לפחות 6 תווים")
+    with _users_lock:
+        users = _load_users()
+        if name in users:
+            raise ValueError("כבר יש משתמש בשם הזה")
+        users[name] = {"pw": _hash_pw(password), "created": time.time()}
+        _save_users(users)
+
+
+def set_password(name, password):
+    if len(password or "") < 6:
+        raise ValueError("הסיסמה צריכה להיות לפחות 6 תווים")
+    with _users_lock:
+        users = _load_users()
+        if name not in users:
+            raise ValueError("המשתמש לא נמצא")
+        users[name]["pw"] = _hash_pw(password)
+        _save_users(users)
+
+
+def remove_user(name):
+    with _users_lock:
+        users = _load_users()
+        if users.pop(name, None) is None:
+            return False
+        _save_users(users)
+        return True
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
-    def logged_in(self):
+    def who(self):
+        """מחזיר ("admin", "") למנהל, ("user", שם) למשתמש, או None אם לא מחובר."""
         c = SimpleCookie(self.headers.get("Cookie", ""))
-        return "auth" in c and hmac.compare_digest(c["auth"].value, TOKEN)
+        if "auth" in c and hmac.compare_digest(c["auth"].value, TOKEN):
+            return ("admin", "")
+        if "trauth" in c and "." in c["trauth"].value:
+            enc, sig = c["trauth"].value.split(".", 1)
+            try:
+                name = base64.urlsafe_b64decode(enc + "=" * (-len(enc) % 4)).decode()
+            except Exception:
+                return None
+            u = _load_users().get(name)
+            if u and hmac.compare_digest(_user_cookie(name, u["pw"]).split(";")[0], f"trauth={enc}.{sig}"):
+                return ("user", name)
+        return None
+
+    def my_job(self, jid):
+        """העבודה, רק אם המחובר רשאי לראות אותה."""
+        job = transcribe.get_job(jid)
+        if job and (self.role == "admin" or job.get("owner", "") == self.uname):
+            return job
+        return None
 
     def reply(self, code, body, ctype="application/json; charset=utf-8", headers=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -104,7 +205,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         for k, v in (headers or {}).items():
-            self.send_header(k, v)
+            for one in (v if isinstance(v, list) else [v]):
+                self.send_header(k, one)
         self.end_headers()
         self.wfile.write(data)
 
@@ -118,18 +220,41 @@ class Handler(BaseHTTPRequestHandler):
             if LINK_KEY and len(LINK_KEY) >= 20 and hmac.compare_digest(q.get("key", ""), LINK_KEY):
                 return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
             return self.reply(200, LOGIN_HTML, "text/html; charset=utf-8")
-        if not self.logged_in():
+        if url.path == "/logout":
+            return self.reply(302, "", headers={"Location": "login", "Set-Cookie": LOGOUT_COOKIES})
+        me = self.who()
+        if not me:
             if url.path.startswith("/api/"):
                 return self.json({"error": "צריך להתחבר"}, 401)
             return self.reply(302, "", headers={"Location": "login"})
+        self.role, self.uname = me
+        admin = self.role == "admin"
         if url.path == "/":
             return self.reply(200, TRANSCRIBE_HTML, "text/html; charset=utf-8")
+        if url.path == "/api/tr/me":
+            return self.json({"role": self.role, "name": self.uname})
         if url.path == "/api/tr/jobs":
-            return self.json(transcribe.list_jobs())
+            jobs = transcribe.list_jobs()
+            if not admin:
+                jobs = [j for j in jobs if j.get("owner", "") == self.uname]
+            return self.json(jobs)
+        if url.path == "/api/tr/usage":
+            if not admin:
+                return self.json({"error": "רק למנהל"}, 403)
+            return self.json(common.get_usage())
+        if url.path == "/api/tr/users":
+            if not admin:
+                return self.json({"error": "רק למנהל"}, 403)
+            users = _load_users()
+            counts = {}
+            for j in transcribe.list_jobs():
+                counts[j.get("owner", "")] = counts.get(j.get("owner", ""), 0) + 1
+            return self.json([{"name": n, "created": u.get("created"), "jobs": counts.get(n, 0)}
+                              for n, u in sorted(users.items())])
         if url.path == "/api/tr/mailto":
-            return self.json({"to": (common.ALLOWED_SENDERS or [""])[0]})
+            return self.json({"to": (common.ALLOWED_SENDERS or [""])[0] if admin else ""})
         if url.path in ("/api/tr/download", "/api/tr/view"):
-            job = transcribe.get_job(q.get("id", ""))
+            job = self.my_job(q.get("id", ""))
             path = job and transcribe.output_path(job["id"], q.get("kind", ""))
             if not path:
                 return self.json({"error": "לא נמצא"}, 404)
@@ -143,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
                 headers["Content-Disposition"] = f"attachment; filename=\"transcript.txt\"; filename*=UTF-8''{fname}"
             return self.reply(200, data, "text/plain; charset=utf-8", headers)
         if url.path == "/api/tr/original":
-            job = transcribe.get_job(q.get("id", ""))
+            job = self.my_job(q.get("id", ""))
             path = job and transcribe.source_path(job["id"])
             if not path:
                 return self.json({"error": "לא נמצא"}, 404)
@@ -156,13 +281,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, data, ctype, {
                 "Content-Disposition": f"{how}; filename=\"original{ext}\"; filename*=UTF-8''{fname}"})
         if url.path == "/api/tr/page":
-            path = transcribe.page_image(q.get("id", ""), q.get("n", ""))
+            job = self.my_job(q.get("id", ""))
+            path = job and transcribe.page_image(job["id"], q.get("n", ""))
             if not path:
                 return self.json({"error": "לא נמצא"}, 404)
             with open(path, "rb") as f:
                 return self.reply(200, f.read(), "image/png")
         if url.path == "/api/tr/pages":
-            jid = q.get("id", "")
+            job = self.my_job(q.get("id", ""))
+            if not job:
+                return self.json({"error": "לא נמצא"}, 404)
+            jid = job["id"]
             texts = transcribe.page_texts(jid, q.get("kind", ""))
             return self.json({"pages": [
                 {"n": n, "text": t, "img": bool(transcribe.page_image(jid, n))}
@@ -171,16 +300,25 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
+        n = int(self.headers.get("Content-Length") or 0)
         if url.path == "/login":
-            n = int(self.headers.get("Content-Length") or 0)
             data = urllib.parse.parse_qs(self.rfile.read(n).decode("utf-8"))
-            if hmac.compare_digest((data.get("password") or [""])[0], PASSWORD):
-                return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
+            name = _norm_name((data.get("username") or [""])[0])
+            password = (data.get("password") or [""])[0]
+            if name in ADMIN_NAMES:
+                if hmac.compare_digest(password, PASSWORD):
+                    return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
+            else:
+                u = _load_users().get(name)
+                if u and _check_pw(password, u["pw"]):
+                    return self.reply(302, "", headers={"Location": "./", "Set-Cookie": _user_cookie(name, u["pw"])})
             time.sleep(2)  # האטה מול ניחוש סיסמאות
             return self.reply(302, "", headers={"Location": "login?bad=1"})
-        if not self.logged_in():
+        me = self.who()
+        if not me:
             return self.json({"error": "צריך להתחבר"}, 401)
-        n = int(self.headers.get("Content-Length") or 0)
+        self.role, self.uname = me
+        admin = self.role == "admin"
         if url.path == "/api/tr/upload":
             if n > transcribe.MAX_UPLOAD:
                 return self.json({"error": "הקובץ גדול מדי (עד 80MB)"}, 413)
@@ -190,40 +328,63 @@ class Handler(BaseHTTPRequestHandler):
                 job = transcribe.create_job(name, raw,
                                             expand=self.headers.get("X-Expand") != "0",
                                             verify=self.headers.get("X-Verify") != "0",
-                                            mode=self.headers.get("X-Mode", "normal"))
+                                            mode=self.headers.get("X-Mode", "normal"),
+                                            owner=self.uname)
             except ValueError as e:
                 return self.json({"error": str(e)}, 400)
             return self.json(job)
+        data = json.loads(self.rfile.read(n).decode("utf-8") or "{}") if n else {}
         if url.path == "/api/tr/delete":
-            data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
-            return self.json({"ok": transcribe.delete_job(data.get("id", ""))})
+            job = self.my_job(data.get("id", ""))
+            return self.json({"ok": bool(job) and transcribe.delete_job(job["id"])})
         if url.path == "/api/tr/delete_finished":
-            return self.json({"ok": True, "deleted": transcribe.delete_finished()})
+            return self.json({"ok": True, "deleted": transcribe.delete_finished(None if admin else self.uname)})
         if url.path == "/api/tr/email":
-            data = json.loads(self.rfile.read(n).decode("utf-8") or "{}")
+            job = self.my_job(data.get("id", ""))
+            if not job:
+                return self.json({"error": "העבודה לא נמצאה"}, 404)
             try:
-                sent = send_job_email(data.get("id", ""), data.get("to", ""), data.get("items") or [])
+                sent = send_job_email(job["id"], data.get("to", ""), data.get("items") or [])
             except ValueError as e:
                 return self.json({"error": str(e)}, 400)
             except Exception as e:
                 log.exception("שליחת מייל נכשלה")
                 return self.json({"error": f"השליחה נכשלה: {e}"}, 500)
             return self.json({"ok": True, "files": sent})
+        if url.path.startswith("/api/tr/users/"):
+            if not admin:
+                return self.json({"error": "רק למנהל"}, 403)
+            try:
+                if url.path == "/api/tr/users/add":
+                    add_user(data.get("name", ""), data.get("password", ""))
+                elif url.path == "/api/tr/users/password":
+                    set_password(data.get("name", ""), data.get("password", ""))
+                elif url.path == "/api/tr/users/delete":
+                    if not remove_user(data.get("name", "")):
+                        raise ValueError("המשתמש לא נמצא")
+                else:
+                    return self.json({"error": "לא נמצא"}, 404)
+            except ValueError as e:
+                return self.json({"error": str(e)}, 400)
+            return self.json({"ok": True})
         self.json({"error": "לא נמצא"}, 404)
 
 
 LOGIN_HTML = """<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>כניסה - תמלול כתבי יד</title>
-<style>body{font-family:Arial,sans-serif;background:#f4f1ea;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-form{background:#fff;padding:32px;border-radius:12px;box-shadow:0 2px 12px #0001;width:280px}
+<style>body{font-family:Arial,sans-serif;background:#f4f1ea;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;box-sizing:border-box}
+form{background:#fff;padding:32px;border-radius:12px;box-shadow:0 2px 12px #0001;width:100%;max-width:300px}
 h1{font-size:20px;margin:0 0 16px}input{width:100%;box-sizing:border-box;padding:10px;font-size:16px;margin-bottom:12px;border:1px solid #ccc;border-radius:8px}
 button{width:100%;padding:10px;font-size:16px;background:#c96442;color:#fff;border:0;border-radius:8px;cursor:pointer}
-.bad{color:#b00;font-size:14px;margin-bottom:8px}</style></head><body>
+.bad{color:#b00;font-size:14px;margin-bottom:8px}small{display:block;color:#888;margin:-6px 0 12px}</style></head><body>
 <form method="post" action="login"><h1>📜 תמלול כתבי יד - כניסה</h1>
-<div class="bad" id="bad" hidden>סיסמה שגויה</div>
-<input type="password" name="password" placeholder="סיסמה" autofocus>
+<div class="bad" id="bad" hidden>שם המשתמש או הסיסמה שגויים</div>
+<input name="username" placeholder="שם משתמש" autocomplete="username" autocapitalize="none" autofocus>
+<small>מנהל: השאר ריק</small>
+<input type="password" name="password" placeholder="סיסמה" autocomplete="current-password">
 <button>כניסה</button></form>
 <script>if(location.search.includes('bad'))document.getElementById('bad').hidden=false</script></body></html>"""
+
 
 TRANSCRIBE_HTML = r"""<!doctype html><html lang="he" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>תמלול כתבי יד</title>
@@ -269,9 +430,19 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
 #mbox .in{background:#fff;border-radius:12px;padding:20px;width:100%;max-width:420px}
 #mbox input[type=email]{width:100%;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px;direction:ltr;text-align:left}
 #mbox .bt{display:flex;gap:10px;margin-top:14px;align-items:center}
+#top{display:flex;justify-content:space-between;align-items:center;gap:8px;font-size:14px;color:#666}
+#usage .u{margin:6px 0}#usage .ub{height:8px;background:#eee;border-radius:4px;overflow:hidden;margin:3px 0}#usage .ub div{height:100%}
+#usage small{color:#888}
+.users input{padding:8px;font-size:15px;border:1px solid #ccc;border-radius:8px;width:100%}
+.users .addf{display:grid;grid-template-columns:1fr 1fr auto;gap:8px;margin:10px 0}
+.users .ur{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid #f0f0f0;font-size:14px}
+.users .ur b{flex:1;min-width:100px}
+.owner{display:inline-block;font-size:12px;background:#e8eef7;color:#3a5a8a;border-radius:10px;padding:1px 8px;margin-right:6px;font-weight:normal}
+@media(max-width:600px){.users .addf{grid-template-columns:1fr}}
 @media(max-width:800px){.row{grid-template-columns:1fr}.row .img{position:static;max-height:60vh}}
 </style></head><body><div class="wrap">
 
+<div id="top"><span id="who"></span><a href="logout">יציאה</a></div>
 <h1>📜 תמלול כתבי יד, PDF ותמונות</h1>
 <div class="note">קודם לומדים את כתב היד של הכותב מתוך המסמך. אחר כך כל עמוד מתומלל אות אחר אות, עובר הגהה נוספת מול התמונה, ואז מתווסף פענוח לראשי התיבות.
 מתקבלים שני קבצי טקסט: תמלול מדויק בלבד, ותמלול עם פענוח בסוגריים מרובעים.
@@ -289,8 +460,13 @@ pre{white-space:pre-wrap;background:#fbfaf7;border:1px solid #eee;border-radius:
  <label><input type="checkbox" id="expand" checked> פענוח ראשי תיבות</label>
  <button id="go" onclick="upload()">התחל תמלול</button> <span id="msg"></span>
 </div>
+<div class="card" id="usage" hidden>טוען מצב מכסה...</div>
 <div class="card"><div class="jh"><b>עבודות</b><button class="del" id="delall" onclick="delFinished()" hidden>🗑 מחק את כל העבודות שהסתיימו</button></div><div id="jobs"></div></div>
 </div>
+<div class="card users" id="users" hidden><b>👥 משתמשים</b>
+ <div class="note">כל משתמש נכנס לדף הזה עם שם המשתמש והסיסמה שלו, ורואה רק את העבודות שהוא העלה. הוא לא רואה את המכסה ואת רשימת המשתמשים. כולם חולקים את אותה מכסה ואותו תור.</div>
+ <div class="addf"><input id="nu" placeholder="שם משתמש חדש" autocapitalize="none"><input id="np" placeholder="סיסמה (לפחות 6 תווים)"><button onclick="addUser()">הוסף</button></div>
+ <div id="ulist"></div></div>
 <div id="mbox" hidden><div class="in"><b>✉️ שליחת הקבצים במייל</b>
  <div class="s" id="mname"></div>
  <label>לכתובת:<input type="email" id="mto" placeholder="name@example.com"></label>
@@ -342,7 +518,8 @@ async function load(){
    <a href="#" onclick="view('${j.id}');return false">הצג והשווה למקור</a>`:'';
   const orig=`<a href="api/tr/original?id=${j.id}">הורד את המקור</a>`;
   const mode=j.mode=='strict'?'<span class="tag">קפדני</span>':(j.mode?'<span class="tag">רגיל</span>':'');
-  return `<div class="job"><div class="n">${esc(j.name)} ${mode}</div>
+  const own=me.role=='admin'?`<span class="owner">${j.owner?'👤 '+esc(j.owner):'מנהל'}</span>`:'';
+  return `<div class="job"><div class="n">${esc(j.name)} ${mode}${own}</div>
    <div class="s">${esc(st)}${j.status=='running'&&j.done?' · אפשר כבר להוריד את מה שמוכן':''}</div>
    <div class="s">🕒 ${when(j)}</div>
    ${j.status=='running'?`<div class="bar"><div style="width:${pct}%"></div></div>`:''}
@@ -396,7 +573,36 @@ async function sendMail(){
   m.textContent='✅ נשלח';setTimeout(closeMail,1200)}
  catch(e){m.textContent='';alert('השליחה נכשלה');b.disabled=false}}
 document.addEventListener('keydown',e=>{if(e.key=='Escape')closeMail()});
-load();setInterval(load,5000);
+let me={role:'user',name:''};
+function rtime(t){if(!t)return'';const d=new Date(t),p=n=>String(n).padStart(2,'0');
+ const same=d.toDateString()==new Date().toDateString();
+ return (same?'היום':d.toLocaleDateString('he-IL',{weekday:'long'})+' '+d.getDate()+'.'+(d.getMonth()+1))+' ב-'+p(d.getHours())+':'+p(d.getMinutes())}
+function urow(name,u){if(!u||u.used==null)return'';const left=Math.max(0,100-Math.round(u.used));
+ const c=left<15?'#c0392b':left<40?'#e0a030':'#2a9d4b';
+ return `<div class="u">${name}: נשארו <b>${left}%</b><div class="ub"><div style="width:${left}%;background:${c}"></div></div><small>מתחדש ${rtime(u.resets_at)}</small></div>`}
+async function loadUsage(){const box=document.getElementById('usage');
+ try{const u=await (await fetch('api/tr/usage')).json();
+  if(u.error){box.textContent='⚠️ '+u.error;return}
+  box.innerHTML=`<b>📊 מכסת Claude</b> · מנוי <b>${esc(u.plan||'?')}</b> ${u.status=='active'?'פעיל ✅':esc(u.status||'')}`+urow('מכסה ל-5 שעות',u.session)+urow('מכסה שבועית',u.week)}
+ catch(e){box.textContent='⚠️ לא הצלחתי לקרוא את מצב המכסה'}}
+async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return r.json()}
+async function loadUsers(){const l=await (await fetch('api/tr/users')).json();
+ document.getElementById('ulist').innerHTML=l.map(u=>`<div class="ur"><b>👤 ${esc(u.name)}</b><span class="s">${u.jobs} עבודות · נוצר ${dt(u.created)}</span>
+  <button class="mail" onclick="pwUser('${esc(u.name)}')">🔑 סיסמה חדשה</button><button class="del" onclick="delUser('${esc(u.name)}')">🗑 מחק</button></div>`).join('')||'<div class="s">אין עדיין משתמשים</div>'}
+async function addUser(){const n=document.getElementById('nu'),p=document.getElementById('np');
+ const d=await post('api/tr/users/add',{name:n.value,password:p.value});if(d.error){alert(d.error);return}
+ alert('המשתמש נוסף.\nכתובת הכניסה: '+new URL('login',location.href).href+'\nשם משתמש: '+n.value.trim().toLowerCase()+'\nסיסמה: '+p.value);
+ n.value='';p.value='';loadUsers()}
+async function pwUser(n){const p=prompt('סיסמה חדשה עבור '+n+' (לפחות 6 תווים). המשתמש ינותק ויצטרך להיכנס שוב:');if(!p)return;
+ const d=await post('api/tr/users/password',{name:n,password:p});alert(d.error||'הסיסמה שונתה')}
+async function delUser(n){if(!confirm('למחוק את המשתמש '+n+'? הוא ינותק מיד. העבודות שלו יישארו, ואתה תמשיך לראות אותן.'))return;
+ const d=await post('api/tr/users/delete',{name:n});if(d.error)alert(d.error);loadUsers()}
+(async()=>{try{me=await (await fetch('api/tr/me')).json()}catch(e){}
+ if(me.error){location='login';return}
+ document.getElementById('who').textContent=me.role=='admin'?'מחובר כמנהל':'מחובר כ: '+me.name;
+ if(me.role=='admin'){document.getElementById('usage').hidden=false;document.getElementById('users').hidden=false;
+  loadUsage();setInterval(loadUsage,120000);loadUsers()}
+ load();setInterval(load,5000)})();
 </script></body></html>"""
 
 

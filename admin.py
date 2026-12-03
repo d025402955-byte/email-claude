@@ -66,38 +66,8 @@ def with_files(text, paths):
     return f"{text}\n\nקבצים מצורפים (קרא אותם עם הכלי Read):\n{lines}".strip()
 
 
-# ---------- מצב המנוי והמכסה ----------
-_usage_cache = {"t": 0, "data": None}
-
-
-def _oauth_get(path, token):
-    req = urllib.request.Request("https://api.anthropic.com/api/oauth/" + path, headers={
-        "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20"})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.load(r)
-
-
-def get_usage():
-    if _usage_cache["data"] and time.time() - _usage_cache["t"] < 60:
-        return _usage_cache["data"]
-    try:
-        with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
-            token = json.load(f)["claudeAiOauth"]["accessToken"]
-        usage = _oauth_get("usage", token)
-        org = _oauth_get("profile", token).get("organization") or {}
-        def part(x):
-            return x and {"used": x.get("utilization"), "resets_at": x.get("resets_at")}
-        data = {
-            "plan": (org.get("organization_type") or "").replace("claude_", "").capitalize(),
-            "status": org.get("subscription_status"),
-            "session": part(usage.get("five_hour")),
-            "week": part(usage.get("seven_day")),
-        }
-    except Exception as e:
-        log.warning("קריאת המכסה נכשלה: %s", e)
-        data = {"error": "לא הצלחתי לקרוא את מצב המכסה כרגע"}
-    _usage_cache.update(t=time.time(), data=data)
-    return data
+# מצב המנוי והמכסה - הקוד עצמו ב-common.py, כדי שגם דף התמלול ישתמש בו
+get_usage = common.get_usage
 
 
 # שגיאות אחרונות בשליחה, כדי להציג אותן בדף

@@ -424,7 +424,7 @@ def list_jobs():
     return jobs
 
 
-def create_job(filename, data, expand=True, verify=True, mode="normal"):
+def create_job(filename, data, expand=True, verify=True, mode="normal", owner=""):
     if len(data) > MAX_UPLOAD:
         raise ValueError("הקובץ גדול מדי (עד 80MB)")
     filename = os.path.basename(filename or "file")
@@ -439,6 +439,7 @@ def create_job(filename, data, expand=True, verify=True, mode="normal"):
     job = {"id": jid, "name": filename, "created": time.time(), "status": "queued",
            "expand": bool(expand), "verify": bool(verify),
            "mode": mode if mode in MODES else "normal",
+           "owner": owner or "",
            "pages": 0, "done": 0, "step": "ממתין בתור", "error": None, "warnings": []}
     _save(job)
     _q.put(jid)
@@ -457,10 +458,12 @@ def delete_job(jid):
     return True
 
 
-def delete_finished():
-    """מוחק את כל העבודות שהסתיימו או נכשלו. מחזיר כמה נמחקו."""
+def delete_finished(owner=None):
+    """מוחק את כל העבודות שהסתיימו או נכשלו (של משתמש מסוים, או של כולם). מחזיר כמה נמחקו."""
     n = 0
     for job in list_jobs():
+        if owner is not None and job.get("owner", "") != owner:
+            continue
         if job["status"] in ("done", "error") and delete_job(job["id"]):
             n += 1
     return n
