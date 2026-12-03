@@ -29,10 +29,8 @@ from common import cfg, state
 log = common.get_logger("admin")
 PASSWORD = cfg("ADMIN_PASSWORD", required=True)
 PORT = int(cfg("ADMIN_PORT", "8090"))
-TOKEN = hmac.new(PASSWORD.encode(), b"email-claude-admin", hashlib.sha256).hexdigest()
 # קישור כניסה אישי, בלי להקליד סיסמה: https://<השרת>/email/login?key=<ADMIN_LINK_KEY>
 LINK_KEY = cfg("ADMIN_LINK_KEY", "")
-COOKIE = f"auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
 
 # קבצים שמצורפים מהדף נשמרים כאן, בתוך תיקיית העבודה כדי ש-Claude יוכל לקרוא אותם
 UPLOAD_DIR = os.path.join(common.WORK_DIR, "uploads")
@@ -109,7 +107,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- עזרים ----------
     def logged_in(self):
         c = SimpleCookie(self.headers.get("Cookie", ""))
-        return "auth" in c and hmac.compare_digest(c["auth"].value, TOKEN)
+        return "auth" in c and hmac.compare_digest(c["auth"].value, common.admin_token())
 
     def reply(self, code, body, ctype="application/json; charset=utf-8", headers=None):
         data = body if isinstance(body, bytes) else body.encode("utf-8")
@@ -138,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         if url.path == "/login":
             if LINK_KEY and len(LINK_KEY) >= 20 and hmac.compare_digest(q.get("key", ""), LINK_KEY):
-                return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
+                return self.reply(302, "", headers={"Location": "./", "Set-Cookie": common.admin_cookie()})
             return self.reply(200, LOGIN_HTML, "text/html; charset=utf-8")
         if not self.logged_in():
             if url.path.startswith("/api/"):
@@ -172,7 +170,7 @@ class Handler(BaseHTTPRequestHandler):
             if hmac.compare_digest(data.get("password", ""), PASSWORD):
                 return self.reply(302, "", headers={
                     "Location": "./",
-                    "Set-Cookie": COOKIE,
+                    "Set-Cookie": common.admin_cookie(),
                 })
             time.sleep(2)  # האטה מול ניחוש סיסמאות
             return self.reply(302, "", headers={"Location": "login?bad=1"})

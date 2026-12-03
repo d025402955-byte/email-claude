@@ -30,7 +30,6 @@ log = common.get_logger("transcribe-web")
 PASSWORD = cfg("ADMIN_PASSWORD", required=True)
 PORT = int(cfg("TRANSCRIBE_PORT", "8092"))
 # אותו אסימון כמו בדף הניהול, כך שכניסה לאחד מכניסה גם לשני
-TOKEN = hmac.new(PASSWORD.encode(), b"email-claude-admin", hashlib.sha256).hexdigest()
 LINK_KEY = cfg("ADMIN_LINK_KEY", "")
 TYPES = {".pdf": "application/pdf", ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
          ".webp": "image/webp", ".gif": "image/gif", ".tif": "image/tiff", ".tiff": "image/tiff", ".bmp": "image/bmp"}
@@ -88,7 +87,6 @@ def send_job_email(jid, to, items):
     return len(files)
 
 
-COOKIE = f"auth={TOKEN}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
 LOGOUT_COOKIES = ["auth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0",
                   "trauth=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"]
 
@@ -187,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
     def who(self):
         """מחזיר ("admin", "") למנהל, ("user", שם) למשתמש, או None אם לא מחובר."""
         c = SimpleCookie(self.headers.get("Cookie", ""))
-        if "auth" in c and hmac.compare_digest(c["auth"].value, TOKEN):
+        if "auth" in c and hmac.compare_digest(c["auth"].value, common.admin_token()):
             return ("admin", "")
         if "trauth" in c and "." in c["trauth"].value:
             enc, sig = c["trauth"].value.split(".", 1)
@@ -228,7 +226,7 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in urllib.parse.parse_qs(url.query).items()}
         if url.path == "/login":
             if LINK_KEY and len(LINK_KEY) >= 20 and hmac.compare_digest(q.get("key", ""), LINK_KEY):
-                return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
+                return self.reply(302, "", headers={"Location": "./", "Set-Cookie": common.admin_cookie()})
             return self.reply(200, LOGIN_HTML, "text/html; charset=utf-8")
         if url.path == "/logout":
             return self.reply(302, "", headers={"Location": "login", "Set-Cookie": LOGOUT_COOKIES})
@@ -318,7 +316,7 @@ class Handler(BaseHTTPRequestHandler):
             password = (data.get("password") or [""])[0]
             if name in ADMIN_NAMES:
                 if hmac.compare_digest(password, PASSWORD):
-                    return self.reply(302, "", headers={"Location": "./", "Set-Cookie": COOKIE})
+                    return self.reply(302, "", headers={"Location": "./", "Set-Cookie": common.admin_cookie()})
             else:
                 u = _load_users().get(name)
                 if u and _check_pw(password, u["pw"]):

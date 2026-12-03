@@ -6,3 +6,4 @@ __pycache__/
 transcribe_jobs/
 work/uploads/
 transcribe_users.json
+admin_session.key

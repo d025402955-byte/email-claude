@@ -4,6 +4,8 @@
 import contextlib
 import email.utils
 import fcntl
+import hashlib
+import hmac
 import json
 import logging
 import os
@@ -140,3 +142,31 @@ def get_usage():
         data = {"error": "לא הצלחתי לקרוא את מצב המכסה כרגע"}
     _usage_cache.update(t=time.time(), data=data)
     return data
+
+
+# ---------- כניסת מנהל ----------
+# אסימון הכניסה של המנהל (לדף הניהול ולדף התמלול) נגזר מהסיסמה ומסוד שבקובץ admin_session.key.
+# החלפת הסוד מנתקת מיד את כל מי שמחובר כמנהל, בכל המכשירים.
+ADMIN_SECRET_FILE = os.path.join(HERE, "admin_session.key")
+
+
+def admin_token():
+    try:
+        with open(ADMIN_SECRET_FILE, encoding="utf-8") as f:
+            secret = f.read().strip()
+    except FileNotFoundError:
+        secret = ""
+    msg = b"email-claude-admin" + (b"|" + secret.encode() if secret else b"")
+    return hmac.new(cfg("ADMIN_PASSWORD", "").encode(), msg, hashlib.sha256).hexdigest()
+
+
+def admin_cookie():
+    return f"auth={admin_token()}; HttpOnly; SameSite=Lax; Path=/; Max-Age=31536000"
+
+
+def logout_all_admins():
+    """מחליף את הסוד, וכך כל עוגיות הכניסה הקיימות של המנהל מפסיקות לעבוד."""
+    tmp = ADMIN_SECRET_FILE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(os.urandom(32).hex())
+    os.replace(tmp, ADMIN_SECRET_FILE)
