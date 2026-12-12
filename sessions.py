@@ -5,6 +5,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -22,6 +23,7 @@ WEB_MARK = "[הודעה מדף הניהול]"
 PHONE_MARK = "[שאלה בטלפון]"
 # תזכורת שמצורפת לכל הודעה מדף הניהול ומהמייל, כדי ש-Claude יענה תמיד בעברית גם בשיחות ארוכות.
 # לא מוצגת בדף הניהול (read_messages מסיר אותה).
+PASTED_RE = re.compile(r'<pasted_content[^>]*>(.*)</pasted_content[^>]*>', re.S)
 LANG_NOTE = "(תזכורת: ענה בעברית בלבד - כל משפט, גם עדכונים קצרים באמצע העבודה. המשתמש לא קורא אנגלית.)"
 
 
@@ -146,10 +148,14 @@ def read_messages(session_id, limit=200):
             except ValueError:
                 continue
             kind = item.get("type")
-            if kind not in ("user", "assistant") or item.get("isSidechain"):
-                continue
+            if kind not in ("user", "assistant") or item.get("isSidechain") or item.get("isMeta"):
+                continue  # isMeta: טקסט פנימי (למשל הוראות של כלי), לא הודעה שנכתבה
             message = item.get("message") or {}
             text = _text_of(message.get("content")).strip()
+            # הודעה ארוכה שנשלחה לשיחה נשמרת עטופה ב-<pasted_content ...>. מוציאים את התוכן מהעטיפה
+            m = PASTED_RE.fullmatch(text)
+            if m:
+                text = m.group(1).strip()
             if not text or text.startswith("<"):  # פקודות פנימיות
                 continue
             source = "site"
