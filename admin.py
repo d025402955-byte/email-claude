@@ -313,7 +313,7 @@ function usageRow(name,u){if(!u)return'';const left=Math.max(0,100-Math.round(u.
  return `${name}: נשארו <b>${left}%</b><div class="bar"><div style="width:${left}%;background:${left<15?'#c0392b':left<40?'#e0a030':'#2a9d4b'}"></div></div><div style="font-size:11px;color:#888;margin:-4px 0 6px">מתחדש ${when(u.resets_at)}</div>`}
 async function loadUsage(){const u=await api('api/usage');const box=document.getElementById('usage');
  if(u.error){box.textContent='⚠️ '+u.error;return}
- box.innerHTML=`<div>מנוי: <b>${esc(u.plan||'?')}</b> · ${u.status=='active'?'פעיל ✅':esc(u.status||'')}</div>`+usageRow('מכסה ל-5 שעות',u.session)+usageRow('מכסה שבועית',u.week)}
+ box.innerHTML=`<div>מנוי: <b>${esc(u.plan||'?')}</b> · ${u.status=='active'?'פעיל ✅':esc(u.status||'')}</div>`+usageRow('מכסה ל-5 שעות',u.session)+usageRow('מכסה שבועית',u.week)+(u.stale?`<div style="font-size:11px;color:#b07020">⚠️ לא הצלחתי לבדוק עכשיו. הנתונים מ${when(u.checked_at*1000)}</div>`:'')}
 async function closeThread(){if(cur&&confirm('לסגור את השיחה בשרת? היא לא תימחק, ותיפתח שוב בהודעה הבאה.')){await api('api/close',{key:cur});loadList();loadMsgs()}}
 async function deleteThread(){if(!cur||!confirm('למחוק את השיחה "'+cur+'" לגמרי? כל ההיסטוריה שלה תימחק ואי אפשר יהיה לשחזר אותה.'))return;
  const r=await api('api/delete',{key:cur});if(r.error){alert(r.error);return}

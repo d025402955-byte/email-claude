@@ -7,3 +7,6 @@ transcribe_jobs/
 work/uploads/
 transcribe_users.json
 admin_session.key
+usage_cache.json
+usage_cache.json.lock
+usage_cache.json.tmp

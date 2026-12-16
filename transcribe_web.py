@@ -598,7 +598,7 @@ function urow(name,u){if(!u||u.used==null)return'';const left=Math.max(0,100-Mat
 async function loadUsage(){const box=document.getElementById('usage');
  try{const u=await (await fetch('api/tr/usage')).json();
   if(u.error){box.textContent='⚠️ '+u.error;return}
-  box.innerHTML=`<b>📊 מכסת Claude</b> · מנוי <b>${esc(u.plan||'?')}</b> ${u.status=='active'?'פעיל ✅':esc(u.status||'')}`+urow('מכסה ל-5 שעות',u.session)+urow('מכסה שבועית',u.week)}
+  box.innerHTML=`<b>📊 מכסת Claude</b> · מנוי <b>${esc(u.plan||'?')}</b> ${u.status=='active'?'פעיל ✅':esc(u.status||'')}`+urow('מכסה ל-5 שעות',u.session)+urow('מכסה שבועית',u.week)+(u.stale?`<small>⚠️ לא הצלחתי לבדוק עכשיו. הנתונים מ${rtime(u.checked_at*1000)}</small>`:'')}
  catch(e){box.textContent='⚠️ לא הצלחתי לקרוא את מצב המכסה'}}
 async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b)});return r.json()}
 async function loadUsers(){const l=await (await fetch('api/tr/users')).json();

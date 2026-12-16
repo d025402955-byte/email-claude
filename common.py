@@ -111,7 +111,13 @@ def send_email(to_addr, subject, body, in_reply_to=None, references=None):
 
 
 # ---------- מצב המנוי והמכסה ----------
-_usage_cache = {"t": 0, "data": None}
+# כל השירותים (דף הניהול, דף התמלול) חולקים זיכרון אחד בקובץ, כדי שתצא רק בקשה אחת לשרת של Anthropic.
+# המכסה נבדקת לכל היותר פעם בדקה, פרטי המנוי פעם ב-6 שעות, ואחרי כישלון מחכים כמה דקות לפני ניסיון נוסף.
+USAGE_CACHE_FILE = os.path.join(HERE, "usage_cache.json")
+USAGE_TTL = 60            # שניות בין בדיקות מכסה מוצלחות
+PROFILE_TTL = 6 * 3600    # פרטי המנוי כמעט לא משתנים
+ERROR_BACKOFF = 600       # המתנה אחרי כישלון, אם השרת לא אמר כמה לחכות
+MAX_BACKOFF = 3600
 
 
 def _oauth_get(path, token):
@@ -121,27 +127,80 @@ def _oauth_get(path, token):
         return json.load(r)
 
 
-def get_usage():
-    if _usage_cache["data"] and time.time() - _usage_cache["t"] < 60:
-        return _usage_cache["data"]
+def _read_usage_cache():
     try:
-        with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
-            token = json.load(f)["claudeAiOauth"]["accessToken"]
-        usage = _oauth_get("usage", token)
-        org = _oauth_get("profile", token).get("organization") or {}
-        def part(x):
-            return x and {"used": x.get("utilization"), "resets_at": x.get("resets_at")}
-        data = {
-            "plan": (org.get("organization_type") or "").replace("claude_", "").capitalize(),
-            "status": org.get("subscription_status"),
-            "session": part(usage.get("five_hour")),
-            "week": part(usage.get("seven_day")),
-        }
-    except Exception as e:
-        get_logger("usage").warning("קריאת המכסה נכשלה: %s", e)
-        data = {"error": "לא הצלחתי לקרוא את מצב המכסה כרגע"}
-    _usage_cache.update(t=time.time(), data=data)
-    return data
+        with open(USAGE_CACHE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_usage_cache(c):
+    tmp = USAGE_CACHE_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(c, f, ensure_ascii=False)
+    os.replace(tmp, USAGE_CACHE_FILE)
+
+
+def _retry_after(e):
+    try:
+        return max(60, min(MAX_BACKOFF, int(e.headers.get("Retry-After"))))
+    except (AttributeError, TypeError, ValueError):
+        return ERROR_BACKOFF
+
+
+def _usage_result(c):
+    if not c.get("data"):
+        return {"error": "לא הצלחתי לקרוא את מצב המכסה כרגע"}
+    if c.get("error"):
+        # הבדיקה האחרונה נכשלה: מציגים את הנתונים הקודמים, עם סימון שהם ישנים
+        return dict(c["data"], stale=True, checked_at=c.get("t"))
+    return c["data"]
+
+
+def get_usage():
+    c = _read_usage_cache()
+    now = time.time()
+    if now < c.get("retry_at", 0) or (c.get("data") and not c.get("error") and now - c.get("t", 0) < USAGE_TTL):
+        return _usage_result(c)
+    # נעילה בין התהליכים: רק אחד פונה לשרת, והשני מחכה ומשתמש בתוצאה
+    with open(USAGE_CACHE_FILE + ".lock", "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        c = _read_usage_cache()
+        now = time.time()
+        if now < c.get("retry_at", 0) or (c.get("data") and not c.get("error") and now - c.get("t", 0) < USAGE_TTL):
+            return _usage_result(c)
+        try:
+            with open(os.path.expanduser("~/.claude/.credentials.json")) as f:
+                token = json.load(f)["claudeAiOauth"]["accessToken"]
+            usage = _oauth_get("usage", token)
+            profile = c.get("profile")
+            if not profile or now - c.get("profile_t", 0) > PROFILE_TTL:
+                try:
+                    profile = _oauth_get("profile", token).get("organization") or {}
+                    c["profile"], c["profile_t"] = profile, now
+                except Exception as e:
+                    get_logger("usage").warning("קריאת פרטי המנוי נכשלה: %s", e)
+                    profile = profile or {}
+            def part(x):
+                return x and {"used": x.get("utilization"), "resets_at": x.get("resets_at")}
+            c["data"] = {
+                "plan": (profile.get("organization_type") or "").replace("claude_", "").capitalize(),
+                "status": profile.get("subscription_status"),
+                "session": part(usage.get("five_hour")),
+                "week": part(usage.get("seven_day")),
+            }
+            c.update(t=now, error=None, retry_at=0, fails=0)
+        except Exception as e:
+            fails = c.get("fails", 0) + 1
+            wait = _retry_after(e) if getattr(e, "code", None) == 429 else min(MAX_BACKOFF, ERROR_BACKOFF * fails)
+            get_logger("usage").warning("קריאת המכסה נכשלה: %s (ניסיון הבא בעוד %d דקות)", e, wait // 60)
+            c.update(error=str(e), retry_at=now + wait, fails=fails)
+        try:
+            _write_usage_cache(c)
+        except OSError as e:
+            get_logger("usage").warning("שמירת זיכרון המכסה נכשלה: %s", e)
+        return _usage_result(c)
 
 
 # ---------- כניסת מנהל ----------
