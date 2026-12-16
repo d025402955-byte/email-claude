@@ -116,7 +116,6 @@ def send_email(to_addr, subject, body, in_reply_to=None, references=None):
 USAGE_CACHE_FILE = os.path.join(HERE, "usage_cache.json")
 USAGE_TTL = 60            # שניות בין בדיקות מכסה מוצלחות
 PROFILE_TTL = 6 * 3600    # פרטי המנוי כמעט לא משתנים
-ERROR_BACKOFF = 600       # המתנה אחרי כישלון, אם השרת לא אמר כמה לחכות
 MAX_BACKOFF = 3600
 
 
@@ -144,9 +143,9 @@ def _write_usage_cache(c):
 
 def _retry_after(e):
     try:
-        return max(60, min(MAX_BACKOFF, int(e.headers.get("Retry-After"))))
+        return min(MAX_BACKOFF, int(e.headers.get("Retry-After")))
     except (AttributeError, TypeError, ValueError):
-        return ERROR_BACKOFF
+        return 0
 
 
 def _usage_result(c):
@@ -193,7 +192,8 @@ def get_usage():
             c.update(t=now, error=None, retry_at=0, fails=0)
         except Exception as e:
             fails = c.get("fails", 0) + 1
-            wait = _retry_after(e) if getattr(e, "code", None) == 429 else min(MAX_BACKOFF, ERROR_BACKOFF * fails)
+            # ההמתנה מוכפלת בכל כישלון רצוף (2, 4, 8... דקות, עד שעה), ולא פחות ממה שהשרת ביקש
+            wait = min(MAX_BACKOFF, max(_retry_after(e) if getattr(e, "code", None) == 429 else 0, 120 * 2 ** (fails - 1)))
             get_logger("usage").warning("קריאת המכסה נכשלה: %s (ניסיון הבא בעוד %d דקות)", e, wait // 60)
             c.update(error=str(e), retry_at=now + wait, fails=fails)
         try:
